@@ -1,3 +1,4 @@
+//
 //package com.munot.hospital.service;
 //
 //import com.munot.hospital.common.ApiException;
@@ -47,7 +48,7 @@
 //                             Long appointmentId, User actor) throws IOException {
 //        if (actor.getRole() == Role.PATIENT) throw ApiException.forbidden("Patients cannot upload documents");
 //        if (actor.getRole() == Role.ADMIN) throw ApiException.forbidden("Access denied");
-//        Patient patient = access.requirePatient(actor, patientId); // doctors only for patients they treat
+//        Patient patient = access.requirePatientRecord(actor, patientId);
 //        if (file == null || file.isEmpty()) throw ApiException.badRequest("Please choose a file");
 //        String original = Optional.ofNullable(file.getOriginalFilename()).orElse("document");
 //        original = Paths.get(original).getFileName().toString().replaceAll("[^A-Za-z0-9._ -]", "_");
@@ -105,7 +106,7 @@
 //
 //    public List<ReportView> forPatient(Long patientId, User actor) {
 //        if (actor.getRole() == Role.ADMIN) throw ApiException.forbidden("Access denied");
-//        access.requirePatient(actor, patientId);
+//        access.requirePatientRecord(actor, patientId);
 //        return reports.findByPatientIdOrderByReportDateDescIdDesc(patientId).stream().map(mapper::report).toList();
 //    }
 //
@@ -117,13 +118,14 @@
 //    public Download download(Long documentId, User actor) {
 //        if (actor.getRole() == Role.ADMIN) throw ApiException.forbidden("Access denied");
 //        PatientDocument d = documents.findById(documentId).orElseThrow(() -> ApiException.notFound("Document not found"));
-//        access.requirePatient(actor, d.getPatient().getId());
+//        access.requirePatientRecord(actor, d.getPatient().getId());
 //        Path file = root.resolve(String.valueOf(d.getPatient().getId())).resolve(d.getStoredName()).normalize();
 //        if (!file.startsWith(root) || !Files.isReadable(file)) throw ApiException.notFound("File not found on server");
 //        audit.log("DOCUMENT_DOWNLOADED", "PatientDocument", d.getId(), null);
 //        return new Download(new PathResource(file), d.getFileName(), d.getContentType());
 //    }
 //}
+
 package com.munot.hospital.service;
 
 import com.munot.hospital.common.ApiException;
@@ -131,10 +133,13 @@ import com.munot.hospital.config.AppProperties;
 import com.munot.hospital.dto.ClinicalDtos.ReportView;
 import com.munot.hospital.entity.*;
 import com.munot.hospital.repository.*;
+import com.munot.hospital.util.StoredFiles;
 import org.springframework.core.io.PathResource;
 import org.springframework.core.io.Resource;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.multipart.MultipartFile;
 import java.io.IOException;
 import java.io.InputStream;
@@ -248,5 +253,34 @@ public class DocumentService {
         if (!file.startsWith(root) || !Files.isReadable(file)) throw ApiException.notFound("File not found on server");
         audit.log("DOCUMENT_DOWNLOADED", "PatientDocument", d.getId(), null);
         return new Download(new PathResource(file), d.getFileName(), d.getContentType());
+    }
+
+    /**
+     * Permanently deletes an uploaded document: its report entry, its file record and the file on disk. Doctors and reception only.
+     * The database rows go first, in one transaction; the file is removed only after that transaction has committed, so a failure can
+     * never leave a record that points to a missing file.
+     */
+    @Transactional
+    public void delete(Long documentId, User actor) {
+        if (actor.getRole() != Role.RECEPTIONIST && actor.getRole() != Role.DOCTOR) throw ApiException.forbidden("Only the doctor or reception can delete documents");
+        PatientDocument d = documents.findById(documentId).orElseThrow(() -> ApiException.notFound("Document not found"));
+        Long patientId = d.getPatient().getId();
+        access.requirePatientRecord(actor, patientId);
+        Path file = StoredFiles.resolve(root, patientId, d.getStoredName());
+        Optional<MedicalReport> report = reports.findByDocumentId(documentId);
+        String what = report.map(r -> r.getReportType() + " \"" + r.getTitle() + "\"").orElse(d.getFileName());
+        report.ifPresent(r -> { reports.delete(r); reports.flush(); }); // the report points to the document, so it goes first
+        documents.delete(d);
+        audit.log("DOCUMENT_DELETED", "PatientDocument", documentId, what + " of patient " + patientId);
+        if (file != null) afterCommit(() -> {
+            try { Files.deleteIfExists(file); } catch (IOException e) { org.slf4j.LoggerFactory.getLogger(DocumentService.class).warn("Document {} was deleted but its file could not be removed: {}", documentId, file, e); }
+        });
+    }
+
+    private static void afterCommit(Runnable action) {
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) { action.run(); return; }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override public void afterCommit() { action.run(); }
+        });
     }
 }
