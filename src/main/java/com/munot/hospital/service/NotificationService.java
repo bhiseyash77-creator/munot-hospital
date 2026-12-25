@@ -93,7 +93,7 @@ public class NotificationService {
                 "Follow-up reminder", "Reminder: Your follow-up with " + doctor + " is due tomorrow (" + date + ") at " + hospital() + ".");
         LocalDateTime morning = LocalDateTime.of(f.getFollowUpDate(), LocalTime.of(8, 0));
         if (morning.isAfter(now)) createRows(f.getPatient(), null, NotificationType.FOLLOWUP_REMINDER, "FUD0:" + f.getId(), morning,
-                "Follow-up today", "Reminder: Your follow-up appointment with " + doctor + " is scheduled for today at " + hospital() + ".");
+                "Follow-up today", "Reminder: Your follow-up with " + doctor + " is due today at " + hospital() + ". Please contact us to confirm a time.");
     }
 
     @Transactional
